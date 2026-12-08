@@ -121,6 +121,11 @@ if [ ! -f ".env" ]; then
 else
   info ".env already exists – skipping"
 fi
+# The service runs as the installing user, and on a `git pull` + restart the
+# app appends new settings to .env itself, so the file must be that user's.
+ENV_OWNER="${SUDO_USER:-$(whoami)}"
+chown "$ENV_OWNER" .env 2>/dev/null || true
+chmod 600 .env 2>/dev/null || true
 
 # ---------------------------------------------------
 # 7. Check port availability

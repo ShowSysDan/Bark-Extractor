@@ -1,6 +1,6 @@
 # Bark Extractor 🐾
 
-**Version 1.3.0**
+**Version 1.3.1**
 
 A yt-dlp powered MP3 downloader with a dark web UI. Download audio from YouTube and other supported sites, manage your library, and share access across multiple users — all from a browser on port **5100**.
 
@@ -88,6 +88,11 @@ comment explaining each), never changes existing lines.
 > if that fails it logs the fix and answers 503 to everything rather than
 > running without a login. Bark has no database tables of its own, so there
 > are no migrations to run.
+>
+> If `.env` is owned by root (older installs: `setup.sh` runs under `sudo`),
+> 1.3.1 and later rewrite it as the service user so the keys still get added.
+> If even that is impossible, the journal shows
+> `could not add sign-in settings … Fix: sudo chown <user> .env`.
 
 > **One-time note for upgrading to v1.1.0:** `yt-dlp` used to be tracked in
 > git and is now managed by the app instead. If you previously ran
@@ -217,6 +222,7 @@ falls far behind). Passwords are never logged.
 | `request_refused` | `reason` (`cross_origin` / `cross_origin_login`), `user`, `ip`, `method`, `path`, `origin` | a state-changing request or sign-in from another site |
 | `signin_unavailable` | `reason` (`database_unreachable` / `shared_tables` / `driver_missing` / `invalid_schema_name`) | sign-in can't work (at most once a minute per reason) |
 | `env_keys_added` | `keys` | settings appended to `.env` at startup |
+| `env_keys_failed` | `keys`, `error` | `.env` could not be updated (see the journal for the `chown` fix) |
 | `deps_install` | `result` (`ok` / `failed`), `package` | the start-up install of the PostgreSQL driver |
 
 ## Configuration
@@ -300,6 +306,17 @@ Bark-Extractor/
     can trigger a yt-dlp update immediately
 
 ## Changelog
+
+### 1.3.1 (2026-12-08)
+- **Fixed:** the sign-in settings (`AUTH_DB_SCHEMA`, `DATABASE_URL`, …) were
+  not added to `.env` on installs where `setup.sh` (run with `sudo`) had
+  created `.env` as root: the service runs as the install user and could not
+  append to it. The app now writes the file anew in its own folder (same
+  permissions, now owned by the service user) when it can't append, and
+  logs the exact `chown` fix plus an `env_keys_failed` syslog event when it
+  can't do either. `setup.sh` now makes `.env` the service user's (mode 600).
+- A key only counts as present when it starts its own line (a mention inside
+  another comment no longer hides it).
 
 ### 1.3.0 (2026-12-08)
 - **Family sign-in**: with `DATABASE_URL` + `AUTH_DB_SCHEMA` set, Bark uses

@@ -41,7 +41,7 @@ from bark_extractor.downloader import DownloadManager, JobStatus
 from bark_extractor.file_manager import FileManager
 from bark_extractor import audio_ops, family_auth, syslog_sender, tool_manager
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 # ---------------------------------------------------------------------------
 # Configuration

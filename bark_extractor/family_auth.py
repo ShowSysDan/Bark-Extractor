@@ -153,7 +153,7 @@ def seed_env(env_path):
         return []
     block, added = [], []
     for key, default, comment in ENV_SEED:
-        if re.search(rf"^\s*#?\s*{key}\s*=", text, re.M):
+        if re.search(rf"^[ \t]*#?[ \t]*{key}[ \t]*=", text, re.M):
             continue
         block += [comment, f"{key}={default}" if default is not None else f"# {key}="]
         added.append(key)
@@ -162,15 +162,54 @@ def seed_env(env_path):
     if ENV_SEED_HEADER not in text:
         block.insert(0, ENV_SEED_HEADER)
     prefix = ("\n" if text and not text.endswith("\n") else "") + ("\n" if text else "")
+    addition = prefix + "\n".join(block) + "\n"
     try:
-        with open(env_path, "a") as fh:
-            fh.write(prefix + "\n".join(block) + "\n")
+        _append_env(env_path, text, addition)
     except OSError as exc:
-        _log(f"could not add sign-in settings to {env_path}: {exc}")
+        user = _service_user()
+        _log(f"could not add sign-in settings to {env_path}: {exc}. "
+             f"Fix: sudo chown {user} {env_path} && sudo systemctl restart bark-extractor")
+        _startup_event(f"env_keys_failed keys={','.join(added)} error={_clean(exc.strerror or exc)}")
         return []
     _log(f"Added missing settings to .env: {', '.join(added)}")
     _startup_event(f"env_keys_added keys={','.join(added)}")
     return added
+
+
+def _service_user():
+    try:
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (ImportError, KeyError):
+        return "<service user>"
+
+
+def _append_env(env_path, text, addition):
+    """Append to .env. setup.sh runs under sudo, so on older installs .env is
+    owned by root while the service runs as the install user and can't open it
+    for writing. The folder is the user's, though, so write the whole file anew
+    next to it and rename it over the old one (same mode; now the user's)."""
+    try:
+        with open(env_path, "a") as fh:
+            fh.write(addition)
+        return
+    except PermissionError:
+        if not os.access(env_path.parent, os.W_OK):
+            raise
+    mode = env_path.stat().st_mode & 0o777 if env_path.exists() else 0o600
+    tmp = env_path.with_name(f".env.tmp-{os.getpid()}")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text + addition)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, env_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    _log(f"{env_path} was not writable by this user: rewrote it (now owned by {_service_user()})")
 
 
 # ── Turning it on ────────────────────────────────────────────────────────────
