@@ -39,9 +39,9 @@ from dotenv import load_dotenv
 
 from bark_extractor.downloader import DownloadManager, JobStatus
 from bark_extractor.file_manager import FileManager
-from bark_extractor import audio_ops, syslog_sender, tool_manager
+from bark_extractor import audio_ops, family_auth, syslog_sender, tool_manager
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -50,6 +50,12 @@ APP_VERSION = "1.2.0"
 load_dotenv()
 
 BASE_DIR = Path(__file__).parent
+
+if __name__ == "__main__":
+    # Updates are `git pull` + restart: add the sign-in keys an existing .env
+    # lacks (append only), then read the file again for them.
+    if family_auth.seed_env(BASE_DIR / ".env"):
+        load_dotenv(BASE_DIR / ".env")
 DOWNLOADS_DIR = str(Path(os.getenv("DOWNLOADS_DIR", str(BASE_DIR / "downloads"))).resolve())
 SESSIONS_DIR  = str(Path(os.getenv("SESSIONS_DIR",  str(BASE_DIR / "sessions"))).resolve())
 FFMPEG_PATH = os.getenv("FFMPEG_PATH", "ffmpeg")
@@ -113,14 +119,20 @@ _AUDIO_MIME = {
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
-app.config.update(
-    SESSION_TYPE="filesystem",
-    SESSION_FILE_DIR=SESSIONS_DIR,
-    SESSION_PERMANENT=True,
-    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
-    SESSION_FILE_THRESHOLD=500,
-)
-Session(app)
+
+# Family sign-in (AUTH_DB_SCHEMA + DATABASE_URL): sessions are rows of the
+# shared app_sessions table, so neither Flask-Session nor Flask's own cookie
+# may set a `session` cookie. Otherwise: the Enter gate and Flask-Session.
+SHARED_AUTH = family_auth.init_app(app, BASE_DIR / "requirements.txt")
+if not SHARED_AUTH:
+    app.config.update(
+        SESSION_TYPE="filesystem",
+        SESSION_FILE_DIR=SESSIONS_DIR,
+        SESSION_PERMANENT=True,
+        PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+        SESSION_FILE_THRESHOLD=500,
+    )
+    Session(app)
 
 download_manager = DownloadManager(
     downloads_dir=DOWNLOADS_DIR,
@@ -131,6 +143,7 @@ file_manager = FileManager(downloads_dir=DOWNLOADS_DIR)
 
 syslog_sender.configure(SYSLOG_ENABLED, SYSLOG_HOST, SYSLOG_PORT)
 syslog_sender.send("service_started")
+family_auth.emit_pending()   # .env keys added / pip install, from before syslog was set up
 
 # Recent notable events (tool updates, failed jobs) for the admin panel
 _events: deque = deque(maxlen=200)
@@ -153,10 +166,15 @@ _sse_lock = threading.Lock()
 # Session helper
 # ---------------------------------------------------------------------------
 
+# Jobs are tagged with this id so /api/queue/mine shows "my" jobs. With the
+# family sign-in it lives in the shared session row under Bark's own key.
+_SESSION_ID_KEY = family_auth.SESSION_ID_KEY if SHARED_AUTH else "session_id"
+
+
 def get_session_id() -> str:
-    if "session_id" not in session:
-        session["session_id"] = str(uuid.uuid4())
-    return session["session_id"]
+    if _SESSION_ID_KEY not in session:
+        session[_SESSION_ID_KEY] = str(uuid.uuid4())
+    return session[_SESSION_ID_KEY]
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +185,19 @@ def get_session_id() -> str:
 # (without the gate cookie); it is not a password and assumes a trusted
 # environment. Endpoints that must stay reachable without the cookie:
 _PUBLIC_ENDPOINTS = {"login", "static"}
+
+# Family sign-in only: endpoints for administrators (is_app_admin or role
+# admin). Every other non-GET request needs a user who is not read-only.
+_ADMIN_ENDPOINTS = {
+    "api_get_settings", "api_save_settings", "api_test_syslog",
+    "api_admin_status", "api_admin_update_ytdlp",
+}
+
+
+def _needs_operate() -> bool:
+    """GET requests that still change things (the legacy ?normalize=1 download
+    writes a normalized copy)."""
+    return request.endpoint == "api_download_file" and request.args.get("normalize") == "1"
 
 # The gate is a self-contained signed cookie, not a server-side session, so it
 # works even if the Flask-Session store isn't writable or is split across
@@ -196,6 +227,9 @@ def _safe_next(target: str | None) -> str:
 
 @app.before_request
 def _require_login():
+    if SHARED_AUTH:
+        return family_auth.gate(_PUBLIC_ENDPOINTS | {"logout"}, _ADMIN_ENDPOINTS,
+                                _needs_operate, APP_VERSION)
     if not AUTH_ENABLED:
         return
     if request.endpoint in _PUBLIC_ENDPOINTS:
@@ -210,6 +244,8 @@ def _require_login():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    if SHARED_AUTH:
+        return family_auth.login_view(APP_VERSION)
     if not AUTH_ENABLED or _is_authenticated():
         return redirect(_safe_next(request.args.get("next")))
 
@@ -223,8 +259,10 @@ def login():
     return render_template("login.html", app_version=APP_VERSION)
 
 
-@app.route("/logout")
+@app.route("/logout", methods=["GET", "POST"])
 def logout():
+    if SHARED_AUTH:
+        return family_auth.logout_view()
     session.clear()
     resp = redirect(url_for("login"))
     resp.delete_cookie(_AUTH_COOKIE)
@@ -442,7 +480,8 @@ def api_test_syslog():
 def index():
     get_session_id()  # ensure session is initialised
     return render_template("index.html", app_version=APP_VERSION,
-                           auth_enabled=AUTH_ENABLED)
+                           auth_enabled=AUTH_ENABLED, shared_auth=SHARED_AUTH,
+                           user=family_auth.current_user() if SHARED_AUTH else None)
 
 
 @app.route("/api/version")
@@ -988,7 +1027,9 @@ def _startup():
     os.makedirs(SESSIONS_DIR, exist_ok=True)
 
     # Auth posture
-    if AUTH_ENABLED:
+    if SHARED_AUTH:
+        family_auth.startup_check()
+    elif AUTH_ENABLED:
         src = "SECRET_KEY env" if os.getenv("SECRET_KEY") else f"{BASE_DIR / '.secret_key'}"
         print(f"  [auth] Session gate is ENABLED (signing key from {src})", flush=True)
     else:

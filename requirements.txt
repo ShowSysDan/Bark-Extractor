@@ -5,3 +5,5 @@ Flask-Session>=0.8.0
 # component YouTube now requires.
 yt-dlp[default]>=2026.2.21
 python-dotenv>=1.0.0
+# Family sign-in (only used when DATABASE_URL + AUTH_DB_SCHEMA are set)
+psycopg2-binary>=2.9
