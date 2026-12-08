@@ -85,7 +85,7 @@ source .venv/bin/activate
 section "Installing Python dependencies"
 
 pip install --upgrade pip -q
-pip install -r requirements.txt
+pip install -r requirements.txt   # includes psycopg2-binary for the family sign-in
 info "Dependencies installed"
 
 # ---------------------------------------------------
@@ -192,8 +192,9 @@ if command -v systemctl &>/dev/null; then
   rm -f /tmp/bark-extractor.service
   sudo systemctl daemon-reload
   sudo systemctl enable bark-extractor.service
-  sudo systemctl start bark-extractor.service
-  info "Service installed, enabled, and started"
+  # restart (not start) so a re-run picks up new code and requirements
+  sudo systemctl restart bark-extractor.service
+  info "Service installed, enabled, and (re)started"
   info "  Status:  sudo systemctl status bark-extractor"
   info "  Logs:    sudo journalctl -u bark-extractor -f"
 else

@@ -1,6 +1,6 @@
 # Bark Extractor 🐾
 
-**Version 1.2.0**
+**Version 1.3.0**
 
 A yt-dlp powered MP3 downloader with a dark web UI. Download audio from YouTube and other supported sites, manage your library, and share access across multiple users — all from a browser on port **5100**.
 
@@ -20,6 +20,8 @@ A yt-dlp powered MP3 downloader with a dark web UI. Download audio from YouTube 
 - Waveform seek bar in the built-in player
 - **System panel** (Settings → System): tool versions, "Update yt-dlp now",
   disk usage, and recent errors
+- **Family sign-in** (optional): the same username and password as 321Theater
+  and the other apps, with admin and read-only levels
 - Runs as a systemd service — starts on boot, restarts on failure
 - **Self-maintaining yt-dlp** — downloaded automatically when missing and
   self-updated overnight every few days, so YouTube extraction doesn't rot
@@ -70,10 +72,22 @@ git pull
 sudo systemctl restart bark-extractor
 ```
 
-That's it. Every startup re-checks all dependencies: directories are created,
-FFmpeg presence is verified, and `yt-dlp`/`Deno` are downloaded if missing.
-Your `.env` (including syslog settings saved from the web UI) is gitignored
-and never touched by an update.
+That's it — `git pull` and a restart is the whole update; you don't need to
+re-run `setup.sh`. Every startup re-checks all dependencies: directories are
+created, FFmpeg presence is verified, and `yt-dlp`/`Deno` are downloaded if
+missing. Your `.env` (including syslog settings saved from the web UI) is
+gitignored; an update only ever **appends** settings it is missing (with a
+comment explaining each), never changes existing lines.
+
+> **Upgrading to v1.3.0 (family sign-in):** after the restart, `.env` gains
+> `AUTH_DB_SCHEMA=shared` and an empty `DATABASE_URL=`, and the log says the
+> family sign-in is OFF. Nothing else changes until you fill in
+> `DATABASE_URL` and restart again — see [Sign-in](#sign-in). When it is
+> configured and the PostgreSQL driver (`psycopg2-binary`) is not yet in
+> `.venv`, the app installs `requirements.txt` into its own venv on start;
+> if that fails it logs the fix and answers 503 to everything rather than
+> running without a login. Bark has no database tables of its own, so there
+> are no migrations to run.
 
 > **One-time note for upgrading to v1.1.0:** `yt-dlp` used to be tracked in
 > git and is now managed by the app instead. If you previously ran
@@ -138,6 +152,73 @@ source .venv/bin/activate
 ./BarkExtractor
 ```
 
+## Sign-in
+
+Bark has two modes.
+
+**Family sign-in** (on when both `AUTH_DB_SCHEMA` and `DATABASE_URL` are set):
+a real username/password login against the family's PostgreSQL database —
+the same account as 321Theater and the other apps.
+
+- Users are read (never written) from `"<AUTH_DB_SCHEMA>".users`; 321Theater
+  manages them. Sessions are rows of `"<AUTH_DB_SCHEMA>".app_sessions`, and the
+  `session` cookie holds only a random id (HttpOnly, SameSite=Lax, 12 hours,
+  slid forward as you use the app). Signing in to any family app on the same
+  host signs you in here, and **Sign out** signs you out of all of them.
+- Bark never creates or alters anything in that schema. Its database role
+  needs `USAGE` on the schema, `SELECT` on `users` and
+  `SELECT, INSERT, UPDATE, DELETE` on `app_sessions`; when something is
+  missing, sign-in answers 503 and the log prints the exact `GRANT`.
+- If the database can't be reached, every page and API answers 503 —
+  nobody gets in without a login.
+- Who may do what (re-checked against the database every 5 minutes, whichever
+  app the session was made in):
+
+  | Level | Who | Can |
+  |-------|-----|-----|
+  | Sign in | `is_app_user`, `is_app_admin` or role `admin` (and no pending password change) | browse, play and download files from the library, see the queue |
+  | Operate | signed in and not `is_readonly` | start downloads, stop jobs, normalize / trim / convert / rename / delete files |
+  | Admin | `is_app_admin` or role `admin` | the Settings gear: syslog settings and test, System panel, "Update yt-dlp now" |
+
+  A user without access sees "Your account does not have access to Bark
+  Extractor" and stays signed in to the other apps.
+- `/login` is rate-limited to 15 attempts per minute per IP. Every
+  state-changing request must come from Bark's own page (its `Origin` /
+  `Referer` must name this host), so other sites — including sister apps on
+  another port — can't act for you.
+- Set `SESSION_COOKIE_SECURE=1` when the site is served over HTTPS, and
+  `SESSION_COOKIE_DOMAIN` only to share the sign-in across subdomains.
+
+**Enter gate** (when the family sign-in is off): the previous passwordless
+gate — click **Enter** to start a session (`AUTH_ENABLED=true`, the default),
+or no gate at all with `AUTH_ENABLED=false`. It stops the APIs being hit
+directly but is not a password; use it only on a trusted network.
+
+### Syslog events
+
+With syslog on (Settings → Syslog), every event is one UDP line tagged
+`bark-extractor:`. Sending happens on a background thread, so a slow or
+unreachable syslog server never holds up a request (lines are dropped if it
+falls far behind). Passwords are never logged.
+
+| Event | Fields | When |
+|-------|--------|------|
+| `service_started` | | the app started |
+| `download_started` / `_completed` / `_failed` / `_cancelled` / `_stop_requested` | `id`, `url`, ... | download jobs (also `normalize_`, `trim_`, `convert_`) |
+| `file_downloaded`, `file_renamed`, `file_deleted`, `files_zipped` | `file`, ... | library actions |
+| `settings_saved`, `syslog_test` | | Settings |
+| `session_started` | | Enter gate: someone clicked Enter |
+| `login` | `user`, `ip` | family sign-in succeeded |
+| `login_failed` | `user`, `ip` | wrong username or password |
+| `login_refused` | `user`, `ip`, `reason` (`no_access` / `must_change_password`) | right password, but no access to Bark |
+| `login_rate_limited` | `user`, `ip` | more than 15 attempts a minute from one IP |
+| `logout` | `user`, `ip` | Sign out (signs out of every family app) |
+| `access_denied` | `reason` (`admin_only` / `read_only` / `no_access` / `must_change_password`), `user`, `ip`, `method`, `path` | a signed-in user was refused |
+| `request_refused` | `reason` (`cross_origin` / `cross_origin_login`), `user`, `ip`, `method`, `path`, `origin` | a state-changing request or sign-in from another site |
+| `signin_unavailable` | `reason` (`database_unreachable` / `shared_tables` / `driver_missing` / `invalid_schema_name`) | sign-in can't work (at most once a minute per reason) |
+| `env_keys_added` | `keys` | settings appended to `.env` at startup |
+| `deps_install` | `result` (`ok` / `failed`), `package` | the start-up install of the PostgreSQL driver |
+
 ## Configuration
 
 All settings live in `.env` (created from `.env.example` by `setup.sh`):
@@ -146,7 +227,7 @@ All settings live in `.env` (created from `.env.example` by `setup.sh`):
 |----------|---------|-------------|
 | `PORT` | `5100` | HTTP port to listen on |
 | `DOWNLOADS_DIR` | `./downloads` | Where MP3s are saved |
-| `SESSIONS_DIR` | `./sessions` | Flask session storage |
+| `SESSIONS_DIR` | `./sessions` | Flask session storage (unused with the family sign-in) |
 | `FFMPEG_PATH` | `ffmpeg` | Path to ffmpeg binary |
 | `YTDLP_PATH` | `./yt-dlp` | Path to yt-dlp binary (auto-downloaded when missing) |
 | `YTDLP_AUTO_UPDATE` | `true` | Self-update yt-dlp overnight |
@@ -154,11 +235,16 @@ All settings live in `.env` (created from `.env.example` by `setup.sh`):
 | `YTDLP_UPDATE_HOUR` | `3` | Local hour (0–23) of the update window |
 | `YTDLP_UPDATE_CHANNEL` | `nightly` | yt-dlp channel: `nightly`, `stable`, `master` |
 | `SECRET_KEY` | random | Flask session secret |
+| `AUTH_DB_SCHEMA` | `shared` (appended) | Schema with the family's `users` / `app_sessions` tables |
+| `DATABASE_URL` | empty | `postgresql://user:password@host:5432/db`; the family sign-in is on once this and `AUTH_DB_SCHEMA` are set |
+| `SESSION_COOKIE_SECURE` | off | `1` when served over HTTPS |
+| `SESSION_COOKIE_DOMAIN` | unset | Cookie domain, only to share sign-in across subdomains |
+| `AUTH_ENABLED` | `true` | Enter gate, used only while the family sign-in is off |
 | `FLASK_DEBUG` | `false` | Enable Flask debug mode |
 
 New variables are optional — an existing `.env` without them keeps working
 with the defaults above. On startup the app appends any missing auto-update
-keys to `.env` with their default values so they're easy to find and edit on
+and sign-in keys to `.env` with their default values so they're easy to find and edit on
 the server; existing keys, values, and comments are never modified. Syslog
 settings saved from the web UI are stored in `.env` and are preserved across
 updates.
@@ -172,10 +258,13 @@ Bark-Extractor/
 │   ├── downloader.py        # Job manager: yt-dlp downloads + ffmpeg processing jobs
 │   ├── file_manager.py      # MP3 listing, serving, deletion
 │   ├── audio_ops.py         # ffmpeg normalize / trim / convert / waveform helpers
-│   ├── syslog_sender.py     # Optional UDP syslog integration
+│   ├── family_auth.py       # Family sign-in: shared users/sessions in PostgreSQL
+│   ├── syslog_sender.py     # Optional UDP syslog integration (non-blocking)
 │   └── tool_manager.py      # yt-dlp/Deno download, startup checks, auto-update
 ├── templates/
-│   └── index.html           # Single-page UI
+│   ├── index.html           # Single-page UI
+│   ├── login.html           # Sign-in (family) or Enter (gate) page
+│   └── auth_message.html    # "No access" / "unavailable" page
 ├── static/
 │   ├── css/style.css        # Dark theme
 │   └── js/app.js            # Frontend logic (SSE, file table, forms)
@@ -211,6 +300,24 @@ Bark-Extractor/
     can trigger a yt-dlp update immediately
 
 ## Changelog
+
+### 1.3.0 (2026-12-08)
+- **Family sign-in**: with `DATABASE_URL` + `AUTH_DB_SCHEMA` set, Bark uses
+  the shared username/password login of 321Theater and the other apps
+  (users read from the shared schema, sessions in its `app_sessions` table,
+  one `session` cookie for every app). It replaces the Enter gate and
+  Flask-Session while on; with `DATABASE_URL` empty nothing changes
+- Admin-only Settings gear (syslog, System panel, yt-dlp update); read-only
+  users can browse and download files but not start jobs or change files
+- State-changing requests must come from Bark's own page (Origin/Referer check)
+  while the family sign-in is on
+- Signed-in name and **Sign out** in the header
+- Updates stay `git pull` + restart: missing sign-in keys are appended to
+  `.env`, and the PostgreSQL driver is installed into the venv on start when
+  needed (fails closed if it can't be)
+- Syslog: sign-in events (login, failures, refusals, logout, rate limits,
+  unavailable, `.env` keys added, driver install); syslog sending moved to a
+  background thread so it never blocks a request
 
 ### 1.2.0
 - **Trim / fade editor** with waveform: select a region by dragging, adjust

@@ -20,11 +20,20 @@
     </span>
     <div class="d-flex align-items-center gap-2">
       <span class="badge bg-secondary" id="activeCount">0 active</span>
+      {% if not shared_auth or (user and user.is_admin) %}
       <button class="btn btn-sm btn-outline-secondary" id="settingsBtn" title="Settings"
               data-bs-toggle="modal" data-bs-target="#settingsModal">
         <i class="bi bi-gear"></i>
       </button>
-      {% if auth_enabled %}
+      {% endif %}
+      {% if shared_auth and user %}
+      <span class="small text-muted text-truncate" style="max-width: 12rem;" title="Signed in as {{ user.username }}">
+        <i class="bi bi-person-circle me-1"></i>{{ user.display_name }}{% if not user.can_operate %} <span class="badge bg-secondary">read-only</span>{% endif %}
+      </span>
+      <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('logout') }}" title="Sign out">
+        <i class="bi bi-box-arrow-right me-1"></i><span class="d-none d-sm-inline">Sign out</span>
+      </a>
+      {% elif auth_enabled and not shared_auth %}
       <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('logout') }}" title="Sign out">
         <i class="bi bi-box-arrow-right"></i>
       </a>
@@ -285,7 +294,7 @@
               </div>
               <div class="mt-2">
                 <small class="text-muted">
-                  Events sent over UDP: service_started; download_, normalize_, trim_ and convert_ started / completed / failed / cancelled / stop_requested; file_downloaded, file_renamed, file_deleted, files_zipped, settings_saved.
+                  Events sent over UDP: service_started; download_, normalize_, trim_ and convert_ started / completed / failed / cancelled / stop_requested; file_downloaded, file_renamed, file_deleted, files_zipped, settings_saved; with the family sign-in: login, login_failed, login_refused, logout.
                 </small>
               </div>
             </div>

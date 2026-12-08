@@ -20,15 +20,40 @@
   <div class="card shadow-sm">
     <div class="card-header d-flex align-items-center gap-2">
       <i class="bi bi-box-arrow-in-right"></i>
-      <strong>Enter</strong>
+      <strong>{{ 'Sign in' if shared_auth else 'Enter' }}</strong>
     </div>
     <div class="card-body">
+      {% if shared_auth %}
+      {% if error %}
+      <div class="alert alert-danger py-2 small" role="alert">
+        <i class="bi bi-exclamation-triangle me-1"></i>{{ error }}
+      </div>
+      {% endif %}
+      <form method="POST" action="{{ url_for('login', next=next) if next else url_for('login') }}">
+        <div class="mb-3">
+          <label for="username" class="form-label">Username</label>
+          <input type="text" class="form-control" id="username" name="username"
+                 value="{{ username }}" autocomplete="username" autocapitalize="none"
+                 spellcheck="false" required {% if not username %}autofocus{% endif %} />
+        </div>
+        <div class="mb-3">
+          <label for="password" class="form-label">Password</label>
+          <input type="password" class="form-control" id="password" name="password"
+                 autocomplete="current-password" required {% if username %}autofocus{% endif %} />
+        </div>
+        <button type="submit" class="btn btn-primary w-100">
+          <i class="bi bi-box-arrow-in-right me-1"></i>Sign in
+        </button>
+      </form>
+      <p class="text-muted small mt-3 mb-0">Same account as 321Theater and the other apps.</p>
+      {% else %}
       <p class="text-muted mb-3">Click below to start a session.</p>
       <form method="POST" action="{{ url_for('login', next=request.args.get('next','')) }}">
         <button type="submit" class="btn btn-primary w-100" autofocus>
           <i class="bi bi-box-arrow-in-right me-1"></i>Enter
         </button>
       </form>
+      {% endif %}
     </div>
   </div>
 
