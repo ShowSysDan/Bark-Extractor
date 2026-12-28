@@ -41,7 +41,7 @@ from bark_extractor.downloader import DownloadManager, JobStatus
 from bark_extractor.file_manager import FileManager
 from bark_extractor import audio_ops, family_auth, syslog_sender, tool_manager
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -123,7 +123,7 @@ app.secret_key = SECRET_KEY
 # Family sign-in (AUTH_DB_SCHEMA + DATABASE_URL): sessions are rows of the
 # shared app_sessions table, so neither Flask-Session nor Flask's own cookie
 # may set a `session` cookie. Otherwise: the Enter gate and Flask-Session.
-SHARED_AUTH = family_auth.init_app(app, BASE_DIR / "requirements.txt")
+SHARED_AUTH = family_auth.init_app(app, BASE_DIR / "requirements.txt", APP_VERSION)
 if not SHARED_AUTH:
     app.config.update(
         SESSION_TYPE="filesystem",
@@ -186,8 +186,8 @@ def get_session_id() -> str:
 # environment. Endpoints that must stay reachable without the cookie:
 _PUBLIC_ENDPOINTS = {"login", "static"}
 
-# Family sign-in only: endpoints for administrators (is_app_admin or role
-# admin). Every other non-GET request needs a user who is not read-only.
+# Family sign-in only: endpoints for administrators (the user's is_admin, see
+# family_auth). Every other non-GET request needs a user who is not read-only.
 _ADMIN_ENDPOINTS = {
     "api_get_settings", "api_save_settings", "api_test_syslog",
     "api_admin_status", "api_admin_update_ytdlp",

@@ -16,7 +16,7 @@ _handler = None
 # send() only queues the line; a daemon thread does the UDP send (which may
 # also resolve the host name), so a slow or unreachable syslog server can
 # never hold up a request. When the queue is full, lines are dropped.
-_queue: "queue.Queue[str]" = queue.Queue(maxsize=1000)
+_queue: "queue.Queue[tuple[int, str]]" = queue.Queue(maxsize=1000)
 _worker = None
 _worker_lock = threading.Lock()
 
@@ -59,16 +59,16 @@ def configure(enabled: bool, host: str = "localhost", port: int = 514):
 
 def _drain():
     while True:
-        msg = _queue.get()
+        level, msg = _queue.get()
         logger = _logger
         if logger is not None:
             try:
-                logger.info(msg)
+                logger.log(level, msg)
             except Exception:
                 pass
 
 
-def send(msg: str):
+def send(msg: str, level: int = logging.INFO):
     """Queue a message for syslog if a handler is configured (never blocks)."""
     global _worker
     if _logger is None:
@@ -79,6 +79,6 @@ def send(msg: str):
                 _worker = threading.Thread(target=_drain, daemon=True, name="syslog-sender")
                 _worker.start()
     try:
-        _queue.put_nowait(msg)
+        _queue.put_nowait((level, msg))
     except queue.Full:
         pass

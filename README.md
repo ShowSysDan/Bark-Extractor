@@ -1,6 +1,6 @@
 # Bark Extractor 🐾
 
-**Version 1.3.0**
+**Version 1.4.0**
 
 A yt-dlp powered MP3 downloader with a dark web UI. Download audio from YouTube and other supported sites, manage your library, and share access across multiple users — all from a browser on port **5100**.
 
@@ -89,6 +89,11 @@ comment explaining each), never changes existing lines.
 > running without a login. Bark has no database tables of its own, so there
 > are no migrations to run.
 
+> **Upgrading to v1.4.0 (321Theater's Connected Apps):** `.env` gains
+> `APP_ACCESS_ENFORCE=0` and an empty `APP_URL=`. Who can sign in does not change
+> until you set `APP_ACCESS_ENFORCE=1` — see
+> [Who may use Bark](#who-may-use-bark).
+
 > **One-time note for upgrading to v1.1.0:** `yt-dlp` used to be tracked in
 > git and is now managed by the app instead. If you previously ran
 > `./yt-dlp -U` on your server, the tracked file was modified and `git pull`
@@ -171,14 +176,17 @@ the same account as 321Theater and the other apps.
   missing, sign-in answers 503 and the log prints the exact `GRANT`.
 - If the database can't be reached, every page and API answers 503 —
   nobody gets in without a login.
-- Who may do what (re-checked against the database every 5 minutes, whichever
-  app the session was made in):
+- Who may do what, with `APP_ACCESS_ENFORCE=0` (re-checked against the database
+  every 5 minutes, whichever app the session was made in):
 
   | Level | Who | Can |
   |-------|-----|-----|
   | Sign in | `is_app_user`, `is_app_admin` or role `admin` (and no pending password change) | browse, play and download files from the library, see the queue |
   | Operate | signed in and not `is_readonly` | start downloads, stop jobs, normalize / trim / convert / rename / delete files |
   | Admin | `is_app_admin` or role `admin` | the Settings gear: syslog settings and test, System panel, "Update yt-dlp now" |
+
+  With `APP_ACCESS_ENFORCE=1`, 321Theater decides "Sign in" and "Admin" instead:
+  see [Who may use Bark](#who-may-use-bark).
 
   A user without access sees "Your account does not have access to Bark
   Extractor" and stays signed in to the other apps.
@@ -193,6 +201,49 @@ the same account as 321Theater and the other apps.
 gate — click **Enter** to start a session (`AUTH_ENABLED=true`, the default),
 or no gate at all with `AUTH_ENABLED=false`. It stops the APIs being hit
 directly but is not a password; use it only on a trusted network.
+
+### Who may use Bark
+
+321Theater (3.110.0 or later) keeps a list of the family's apps and who may open
+each one. Bark adds itself to that list on start (as `bark-extractor`), and
+`APP_ACCESS_ENFORCE` says who decides:
+
+- **`0`, observe (default)** — the table above, exactly as before. The log says
+  who 321Theater would refuse (`access_would_refuse`) or no longer make an
+  administrator (`access_would_lose_admin`). A 321Theater that is too old, or a
+  missing grant, is only logged.
+- **`1`, enforce** — 321Theater's answer replaces the table's "Sign in" and "Admin"
+  rows, at sign-in and on every request (an answer is kept for 30 seconds, so a
+  removed user is out within that time):
+  - sign in: not locked or pending, **App User** or **App Admin**, **and** selected
+    for Bark Extractor; no temporary password;
+  - admin: **App Admin**, and selected for Bark Extractor;
+  - operate: as before, `is_readonly` accounts can only browse and download.
+
+  Role `admin` alone no longer gives access or admin: those people need App User or
+  App Admin, plus access to Bark. No answer from the database is a 503, never a "yes".
+
+Bark's database role needs two more grants, on top of the ones above (run once by the
+database owner; replace `bark_app` with the role in `DATABASE_URL`, and `shared` if
+`AUTH_DB_SCHEMA` differs):
+
+```sql
+GRANT USAGE ON SCHEMA shared TO bark_app;
+GRANT SELECT ON shared.app_access_check TO bark_app;
+GRANT SELECT, INSERT, UPDATE ON shared.app_registry TO bark_app;
+```
+
+Never give it write rights on `users` or `app_access`.
+
+To switch over:
+
+1. Update 321Theater to 3.110.0 or later, and run the grants.
+2. Update Bark and restart. Leave `APP_ACCESS_ENFORCE=0`.
+3. In 321Theater, **Settings → Connected Apps**, select Bark Extractor's users.
+4. Watch the log until `access_would_refuse` and `access_would_lose_admin` name only
+   people who should lose it. Each user is checked when they use Bark.
+5. Set `APP_ACCESS_ENFORCE=1` in `.env` and restart. To undo, set it back to `0` and
+   restart.
 
 ### Syslog events
 
@@ -216,6 +267,12 @@ falls far behind). Passwords are never logged.
 | `access_denied` | `reason` (`admin_only` / `read_only` / `no_access` / `must_change_password`), `user`, `ip`, `method`, `path` | a signed-in user was refused |
 | `request_refused` | `reason` (`cross_origin` / `cross_origin_login`), `user`, `ip`, `method`, `path`, `origin` | a state-changing request or sign-in from another site |
 | `signin_unavailable` | `reason` (`database_unreachable` / `shared_tables` / `driver_missing` / `invalid_schema_name`) | sign-in can't work (at most once a minute per reason) |
+| `access_mode` | `mode` (`observe` / `enforce`) | at start: who decides, see [Who may use Bark](#who-may-use-bark) |
+| `access_would_refuse` | `user`, `uid`, `reason` | observe: 321Theater would refuse this user (at most every 10 minutes per user) |
+| `access_would_lose_admin` | `user`, `uid`, `reason` | observe: this administrator would no longer be one |
+| `access_refused` | `user`, `uid`, `reason` (`locked` / `pending` / `not_app_user` / `no_access` / `unknown` / `must_change_password`) | enforce: 321Theater refused this user (at most once a minute per user) |
+| `access_unavailable` | `reason`, `detail` | no answer about access: error in enforce (503), warning in observe |
+| `access_not_registered` | `detail` | Bark could not add itself to 321Theater's list, or left out a bad `APP_URL` |
 | `env_keys_added` | `keys` | settings appended to `.env` at startup |
 | `deps_install` | `result` (`ok` / `failed`), `package` | the start-up install of the PostgreSQL driver |
 
@@ -237,6 +294,8 @@ All settings live in `.env` (created from `.env.example` by `setup.sh`):
 | `SECRET_KEY` | random | Flask session secret |
 | `AUTH_DB_SCHEMA` | `shared` (appended) | Schema with the family's `users` / `app_sessions` tables |
 | `DATABASE_URL` | empty | `postgresql://user:password@host:5432/db`; the family sign-in is on once this and `AUTH_DB_SCHEMA` are set |
+| `APP_ACCESS_ENFORCE` | `0` | `1`: 321Theater decides who may use Bark; `0`: the old rule does, and the log says what would change |
+| `APP_URL` | empty | Bark's address as shown in 321Theater (`http://` or `https://`) |
 | `SESSION_COOKIE_SECURE` | off | `1` when served over HTTPS |
 | `SESSION_COOKIE_DOMAIN` | unset | Cookie domain, only to share sign-in across subdomains |
 | `AUTH_ENABLED` | `true` | Enter gate, used only while the family sign-in is off |
@@ -259,6 +318,8 @@ Bark-Extractor/
 │   ├── file_manager.py      # MP3 listing, serving, deletion
 │   ├── audio_ops.py         # ffmpeg normalize / trim / convert / waveform helpers
 │   ├── family_auth.py       # Family sign-in: shared users/sessions in PostgreSQL
+│   ├── app_access.py        # Old rule or 321Theater's answer (APP_ACCESS_ENFORCE)
+│   ├── theater_access.py    # Copy of 321Theater's client file (don't edit)
 │   ├── syslog_sender.py     # Optional UDP syslog integration (non-blocking)
 │   └── tool_manager.py      # yt-dlp/Deno download, startup checks, auto-update
 ├── templates/
@@ -300,6 +361,16 @@ Bark-Extractor/
     can trigger a yt-dlp update immediately
 
 ## Changelog
+
+### 1.4.0 (2026-12-28)
+- **321Theater decides who may use Bark**, when `APP_ACCESS_ENFORCE=1`: access and
+  admin come from its Settings → Connected Apps, checked at sign-in and on every
+  request. Role `admin` alone then no longer gives access or admin
+- Default `APP_ACCESS_ENFORCE=0`: sign-in works as before, and the log says who
+  would be refused or lose admin
+- Bark adds itself to 321Theater's list of apps on start (new grants: see
+  [Who may use Bark](#who-may-use-bark)); optional `APP_URL` is the address shown there
+- Syslog: `access_*` events, sent with warning / error severity
 
 ### 1.3.0 (2026-12-08)
 - **Family sign-in**: with `DATABASE_URL` + `AUTH_DB_SCHEMA` set, Bark uses
