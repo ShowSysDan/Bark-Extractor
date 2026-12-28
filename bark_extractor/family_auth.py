@@ -10,16 +10,22 @@ On when both AUTH_DB_SCHEMA and DATABASE_URL are set. Then:
 
 A session may have been made by a sister app, so Bark never trusts its flags:
 it re-reads the user and keeps its own verdict under the session key 'bark',
-refreshed every 5 minutes.
+refreshed every 5 minutes. That verdict is the old rule:
 
   sign in    is_app_user OR is_app_admin OR role 'admin' (no pending password change)
   operate    signed in and not is_readonly (downloads, edits, deletes, ...)
   admin      is_app_admin OR role 'admin' (Settings, tool updates)
 
+With APP_ACCESS_ENFORCE=1 321Theater decides "sign in" and "admin" instead (Settings ->
+Connected Apps there), asked at sign-in and on each request (kept 30 s, never in the
+session); "operate" still needs not is_readonly. With 0 (the default) the old rule
+decides and the log says what would change. See app_access.py.
+
 With it off, BarkExtractor keeps its old Enter gate and Flask-Session.
 """
 import importlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -37,8 +43,11 @@ from werkzeug.datastructures import CallbackDict
 from werkzeug.security import check_password_hash
 
 from . import syslog_sender
+from .app_access import ENFORCE_KEY, AccessUnavailable, AppAccess, parse_enforce
 
 APP_NAME = "Bark Extractor"
+APP_KEY = "bark-extractor"            # permanent: a new key is a new app with no users in 321Theater
+APP_DESCRIPTION = "Download audio from YouTube and other supported sites, and manage the shared library."
 VERDICT_KEY = "bark"                  # this app's own verdict in the shared session
 SESSION_ID_KEY = "bark_session_id"    # whose downloads are "mine" (see get_session_id)
 COOKIE_NAME = "session"
@@ -67,6 +76,7 @@ _SHARED_ERRORS = ()
 
 _state = {"enabled": False, "url": "", "schema": "", "broken": None}
 _shared_check = {"at": -1e9, "problems": []}
+_access = None                        # AppAccess, while sign-in is on
 
 
 def _log(msg):
@@ -76,21 +86,39 @@ def _log(msg):
 # Startup events (pip, .env) happen before syslog is configured: kept here
 # until BarkExtractor calls emit_pending() after syslog_sender.configure().
 _pending = []
+_syslog_ready = False
 _last_unavailable = {}
 
 
-def _event(msg):
+def _event(msg, level=logging.INFO):
     """One sign-in event to syslog (queued; never blocks the request)."""
-    syslog_sender.send(msg)
+    syslog_sender.send(msg, level)
 
 
-def _startup_event(msg):
-    _pending.append(msg)
+def _startup_event(msg, level=logging.INFO):
+    _pending.append((msg, level))
 
 
 def emit_pending():
+    global _syslog_ready
+    _syslog_ready = True
     while _pending:
-        _event(_pending.pop(0))
+        _event(*_pending.pop(0))
+
+
+def _access_event(event, **fields):
+    """AppAccess's events (access_*), to the log and to syslog."""
+    level = logging.WARNING
+    if event == "access_mode":
+        level = logging.INFO
+    elif event in ("access_unavailable", "access_not_registered") and _access and _access.enforce:
+        level = logging.ERROR
+    detail = fields.pop("detail", None)
+    msg = " ".join([event] + [f"{k}={_clean(v)}" for k, v in fields.items()])
+    if detail:
+        msg += f" detail={detail!r}"
+    _log(msg if level == logging.INFO else f"{logging.getLevelName(level)}: {msg}")
+    (_event if _syslog_ready else _startup_event)(msg, level)
 
 
 def _unavailable_event(reason):
@@ -134,6 +162,12 @@ ENV_SEED = (
     ("DATABASE_URL", "",
      "# Family sign-in: PostgreSQL URL, e.g. postgresql://user:password@dbhost:5432/family"
      " (login turns on once this is filled in)"),
+    (ENFORCE_KEY, "0",
+     "# Family sign-in: 1 = 321Theater (Settings -> Connected Apps) decides who may use this app;"
+     " 0 = the old rule decides, the log says who 1 would refuse"),
+    ("APP_URL", "",
+     "# Family sign-in: this app's address as shown in 321Theater, e.g. http://bark.example.lan:5100"
+     " (optional)"),
     ("SESSION_COOKIE_SECURE", None,
      "# Family sign-in: set to 1 when the site is served over HTTPS (Secure cookie)"),
     ("SESSION_COOKIE_DOMAIN", None,
@@ -205,9 +239,10 @@ def _import_psycopg2(requirements):
     return True
 
 
-def init_app(app, requirements):
+def init_app(app, requirements, version=""):
     """Switch the app to the family sign-in when configured. Returns True when
     it is on (also when on but broken: then every request answers 503)."""
+    global _access
     url = (os.getenv("DATABASE_URL") or "").strip()
     schema = (os.getenv("AUTH_DB_SCHEMA") or "").strip()
     if not schema or not url:
@@ -230,6 +265,13 @@ def init_app(app, requirements):
              "and restart. Until then every request answers 503 (sign-in is configured, so the app "
              "will not run open).")
         _startup_event("signin_unavailable reason=driver_missing")
+    else:
+        enforce, problem = parse_enforce(os.getenv(ENFORCE_KEY))
+        if problem:
+            _log(f"WARNING: {problem}")
+        _access = AppAccess(_connect, APP_KEY, APP_NAME, description=APP_DESCRIPTION,
+                            url=os.getenv("APP_URL"), version=version, shared_schema=schema,
+                            enforce=enforce, notify=_access_event)
     app.config.update(
         SESSION_COOKIE_NAME=COOKIE_NAME, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_PATH="/", PERMANENT_SESSION_LIFETIME=LIFETIME,
@@ -241,9 +283,11 @@ def init_app(app, requirements):
 
 
 def startup_check():
-    """Log, at start, whether sign-in can work (database reachable, grants)."""
+    """Log, at start, whether sign-in can work (database reachable, grants), and
+    put the app in 321Theater's list."""
     if not enabled() or _state["broken"]:
         return
+    _access.start()
     try:
         conn = _connect()
     except DatabaseUnavailable as exc:
@@ -448,6 +492,7 @@ def _get_user(where, value):
 
 
 def _verdict(u):
+    """The old rule."""
     allowed = bool(u.get("is_app_user") or u.get("is_app_admin") or u.get("role") == "admin")
     why = None
     if not allowed:
@@ -457,7 +502,27 @@ def _verdict(u):
     return {"uid": u["id"], "at": time.time(), "deny": why,
             "name": u.get("display_name") or u["username"],
             "operate": allowed and not u.get("is_readonly", 1),
+            "readonly": bool(u.get("is_readonly", 1)),
             "admin": bool(u.get("is_app_admin") or u.get("role") == "admin")}
+
+
+def _decide(v, username, fresh=False):
+    """(deny message or None, operate, admin) for the verdict v: 321Theater's answer
+    with APP_ACCESS_ENFORCE=1, else the old rule's. Raises DatabaseUnavailable /
+    SignInUnavailable when 321Theater's answer is needed and there is none."""
+    if _access.enforce or not v["deny"]:
+        try:
+            answer = _access.decide(v["uid"], username or "", old_admin=bool(v["admin"]), fresh=fresh)
+        except AccessUnavailable as exc:
+            if isinstance(exc.__cause__, (DatabaseUnavailable, psycopg2.OperationalError)):
+                raise DatabaseUnavailable(str(exc))
+            raise SignInUnavailable(SIGNIN_UNAVAILABLE)
+        if answer is not None:
+            deny = None
+            if not answer.allowed:
+                deny = MUST_CHANGE if answer.reason == "must_change_password" else NO_ACCESS
+            return deny, answer.allowed and not v["readonly"], answer.is_admin
+    return v["deny"], bool(v["operate"]), bool(v["admin"])
 
 
 def current_user():
@@ -472,16 +537,18 @@ def current_user():
     if "user_id" in session:
         v = session.get(VERDICT_KEY)
         if (not isinstance(v, dict) or v.get("uid") != session["user_id"]
-                or time.time() - (v.get("at") or 0) > RECHECK_S):
+                or time.time() - (v.get("at") or 0) > RECHECK_S
+                or (_access.enforce and "readonly" not in v)):      # made before 1.4.0
             u = _get_user("id", session["user_id"])
             if u is None:                 # account deleted: the shared session is void everywhere
                 session.clear()
             else:
                 v = session[VERDICT_KEY] = _verdict(u)
         if "user_id" in session:
+            deny, operate, admin = _decide(v, session.get("username"))
             user = {"user_id": session["user_id"], "username": session.get("username"),
-                    "display_name": v["name"], "deny": v["deny"],
-                    "can_operate": bool(v["operate"]), "is_admin": bool(v["admin"])}
+                    "display_name": v["name"], "deny": deny,
+                    "can_operate": operate, "is_admin": admin}
     g._bark_user = user
     return user
 
@@ -499,6 +566,12 @@ def _rate_limited(ip):
         return len(recent) > LOGIN_LIMIT
 
 
+def _login_unavailable(exc):
+    if isinstance(exc, DatabaseUnavailable):
+        _unavailable_event("database_unreachable")
+    return False, (str(exc) if isinstance(exc, SignInUnavailable) else DB_DOWN), 503
+
+
 def attempt_login(username, password):
     """Returns (ok, message, status). On success the session holds the user."""
     ip = request.remote_addr or "-"
@@ -512,20 +585,22 @@ def attempt_login(username, password):
             raise SignInUnavailable(SIGNIN_UNAVAILABLE)
         user = _get_user("username", username)
     except (SignInUnavailable, DatabaseUnavailable) as exc:
-        if isinstance(exc, DatabaseUnavailable):
-            _unavailable_event("database_unreachable")
-        return False, (str(exc) if isinstance(exc, SignInUnavailable) else DB_DOWN), 503
+        return _login_unavailable(exc)
     ok = check_password_hash(user["password_hash"] if user else _DUMMY_HASH, password) and user is not None
     if not ok:
         _log(f"login failed user={_clean(username)} ip={ip}")
         _event(f"login_failed user={_clean(username)} ip={ip}")
         return False, "Invalid username or password.", 401
     verdict = _verdict(user)
-    if verdict["deny"]:
-        _log(f"login refused user={_clean(username)} ip={ip}: {verdict['deny']}")
-        reason = "no_access" if verdict["deny"] == NO_ACCESS else "must_change_password"
+    try:
+        deny, _, _ = _decide(verdict, user["username"], fresh=True)
+    except (SignInUnavailable, DatabaseUnavailable) as exc:
+        return _login_unavailable(exc)
+    if deny:
+        _log(f"login refused user={_clean(username)} ip={ip}: {deny}")
+        reason = "no_access" if deny == NO_ACCESS else "must_change_password"
         _event(f"login_refused user={_clean(username)} ip={ip} reason={reason}")
-        return False, verdict["deny"], 403
+        return False, deny, 403
     session.clear()                               # session-fixation defense + fresh sid
     session.sid, session.new = secrets.token_urlsafe(32), True
     session.update(user_id=user["id"], username=user["username"], display_name=verdict["name"],
